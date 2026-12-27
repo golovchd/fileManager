@@ -337,3 +337,58 @@ def test_find(mocker, tmp_path: Path, disk: str, dir: bool, name: str, include_p
     create_db(reference_db_path, _DB_TEST_DB_1)
     with FileUtils(reference_db_path) as db:
         db.find(disk, dir,  name, include_path, exclude_path, size, SHA, False, NumbersFormat.KILOBYTES)
+
+
+@pytest.fixture
+def move_db(mocker, tmp_path: Path) -> Path:
+    db_path = tmp_path / _TEST_DB_NAME
+    create_db(db_path, _DB_TEST_DB_1)
+    mocker.patch("file_manager.file_database.get_disk_info",
+                 return_value={"mountpoint": tmp_path})
+    # File record 30 on disk 61BB-02E2 in fileManager_test_1.sql
+    source = tmp_path / "Data/storage/second_dir/foo.txt"
+    source.parent.mkdir(parents=True)
+    source.write_text("test")
+    return db_path
+
+
+@pytest.mark.parametrize(
+    "src, dst, expected_file",
+    [
+        ("Data/storage/second_dir/foo.txt", "archive/new/renamed.txt", "archive/new/renamed.txt"),
+        ("Data/storage/second_dir", "Data/new/", "Data/new/second_dir/foo.txt"),
+    ]
+)
+def test_move_fs_item_creates_parents(
+        move_db: Path, tmp_path: Path, src: str, dst: str, expected_file: str) -> None:
+    with FileUtils(move_db) as db:
+        assert db.move_fs_item("61BB-02E2", src, dst, dry_run=False) == 0
+    assert not (tmp_path / src).exists()
+    assert (tmp_path / expected_file).read_text() == "test"
+    with FileUtils(move_db) as db:
+        assert db.get_path(30) == expected_file
+
+
+def test_move_fs_item_dry_run(move_db: Path, tmp_path: Path) -> None:
+    src = "Data/storage/second_dir/foo.txt"
+    original_db = move_db.read_bytes()
+    with FileUtils(move_db) as db:
+        assert db.move_fs_item("61BB-02E2", src, "archive/new/", dry_run=True) == 0
+    assert (tmp_path / src).read_text() == "test"
+    assert not (tmp_path / "archive").exists()
+    assert move_db.read_bytes() == original_db
+
+
+def test_move_fs_item_failed_move(mocker, move_db: Path) -> None:
+    mocker.patch("file_manager.file_manager_implementation.move", return_value=None)
+    original_db = move_db.read_bytes()
+    with FileUtils(move_db) as db:
+        assert db.move_fs_item("61BB-02E2", "Data/storage/second_dir", "new/", dry_run=False) == 1
+    assert move_db.read_bytes() == original_db
+
+
+def test_move_fs_item_blocked_parent(move_db: Path, tmp_path: Path) -> None:
+    (tmp_path / "archive").touch()
+    with FileUtils(move_db) as db:
+        with pytest.raises(NotADirectoryError):
+            db.move_fs_item("61BB-02E2", "Data/storage/second_dir", "archive/new/", dry_run=True)

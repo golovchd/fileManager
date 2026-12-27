@@ -597,38 +597,39 @@ class FileUtils(FileManagerDatabase):
                 raise ValueError(
                         f"Path {src} is neither file not dir on {disk}")
 
-        parent_id = self.get_dir_id(src.split("/")[:-1])
+        parent_id = self.get_dir_id(src.split("/")[:-1], insert_dirs=not dry_run)
         logging.debug(
             f"Found src parent fsrecord_id {parent_id} for {src_path.parent}")
         object_id = self.get_fsrecord_id(src_path.name, parent_id,
-                                         is_file=is_file)
+                                         is_file=is_file, insert_dirs=not dry_run)
         logging.debug(f"Found src fsrecord_id {object_id} for {src_path}")
 
-        target_parent_from_mount = dst.split("/")[:-1]
         if dst.endswith("/"):
             dst += src_path.name
         dst_path = self.mountpoint / dst
         if dst_path.exists():
             raise ValueError(f"Destination path {dst_path} already exist")
-        if not dst_path.parent.exists():
-            dst_path.parent.mkdir(parents=True)
-        dst_parent_id = self.get_dir_id(
-                target_parent_from_mount, insert_dirs=False)
-        logging.debug(f"Found dst parent fsrecord_id {dst_parent_id} for "
-                      f"{dst_path.parent}")
-        logging.debug(f"Moving dir {src_path} to {dst_path}")
+        dst_parent = dst_path.parent.relative_to(self.mountpoint)
+        if ".." in dst_parent.parts:
+            raise ValueError(f"Invalid destination parent {dst_parent}")
+        if dry_run:
+            existing_parent = next(path for path in dst_path.parents if path.exists())
+            if not existing_parent.is_dir():
+                raise NotADirectoryError(existing_parent)
+            logging.info(f"Dry run, would move {src_path} to {dst_path} "
+                         f"and update fsrecord {object_id}")
+            return 0
 
-        if not dry_run and move(src_path, dst_path) == dst_path:
-            self._exec_query(
-                    _MOVE_FS_RECORD, (dst_parent_id, dst_path.name, object_id),
-                    commit=True)
-        elif dry_run:
-            logging.info(f"Dry run, DB parent undate {parent_id}->"
-                         f"{dst_parent_id}, name {dst_path.name} for fsrecord "
-                         f"{object_id} skipped")
-        else:
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        logging.debug(f"Moving {src_path} to {dst_path}")
+        if move(src_path, dst_path) != dst_path:
             logging.error(f"move({src_path}, {dst_path}) result different from {dst_path}, no DB changes")
             return 1
+
+        dst_parent_id = self.get_dir_id(list(dst_parent.parts))
+        self._exec_query(
+                _MOVE_FS_RECORD, (dst_parent_id, dst_path.name, object_id),
+                commit=True)
         return 0
 
 
