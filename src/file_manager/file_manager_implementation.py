@@ -583,6 +583,8 @@ class FileUtils(FileManagerDatabase):
 
     def move_fs_item(
             self, disk: str, src: str, dst: str, dry_run: bool) -> int:
+        if ".." in src.split("/") + dst.split("/"):
+            raise ValueError(f"Paths with '..' are not supported: {src}, {dst}")
         self.set_disk_by_name(disk)
         self.set_mountpoint()
 
@@ -597,35 +599,38 @@ class FileUtils(FileManagerDatabase):
                 raise ValueError(
                         f"Path {src} is neither file not dir on {disk}")
 
-        parent_id = self.get_dir_id(src.split("/")[:-1])
+        parent_id = self.get_dir_id(list(src_path.parent.resolve().relative_to(self.mountpoint).parts))
         logging.debug(
             f"Found src parent fsrecord_id {parent_id} for {src_path.parent}")
         object_id = self.get_fsrecord_id(src_path.name, parent_id,
                                          is_file=is_file)
         logging.debug(f"Found src fsrecord_id {object_id} for {src_path}")
 
-        target_parent_from_mount = dst.split("/")[:-1]
         if dst.endswith("/"):
             dst += src_path.name
         dst_path = self.mountpoint / dst
+        dst_path = dst_path.parent.resolve() / dst_path.name
+        target_parent_from_mount = list(dst_path.relative_to(self.mountpoint).parts[:-1])
         if dst_path.exists():
             raise ValueError(f"Destination path {dst_path} already exist")
+        if any(not path.is_dir() or path.is_mount() or path.samefile(src_path) for path in dst_path.parents
+               if self.mountpoint in path.parents and path.exists()):
+            raise ValueError(f"Destination path {dst_path} is under a file, another disk or the source")
+        if dry_run:
+            logging.info(f"Dry run, moving {src_path} to {dst_path} skipped")
+            return 0
+
         if not dst_path.parent.exists():
             dst_path.parent.mkdir(parents=True)
-        dst_parent_id = self.get_dir_id(
-                target_parent_from_mount, insert_dirs=False)
+        dst_parent_id = self.get_dir_id(target_parent_from_mount)
         logging.debug(f"Found dst parent fsrecord_id {dst_parent_id} for "
                       f"{dst_path.parent}")
         logging.debug(f"Moving dir {src_path} to {dst_path}")
 
-        if not dry_run and move(src_path, dst_path) == dst_path:
+        if move(src_path, dst_path) == dst_path:
             self._exec_query(
                     _MOVE_FS_RECORD, (dst_parent_id, dst_path.name, object_id),
                     commit=True)
-        elif dry_run:
-            logging.info(f"Dry run, DB parent undate {parent_id}->"
-                         f"{dst_parent_id}, name {dst_path.name} for fsrecord "
-                         f"{object_id} skipped")
         else:
             logging.error(f"move({src_path}, {dst_path}) result different from {dst_path}, no DB changes")
             return 1

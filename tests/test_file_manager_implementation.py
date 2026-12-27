@@ -337,3 +337,86 @@ def test_find(mocker, tmp_path: Path, disk: str, dir: bool, name: str, include_p
     create_db(reference_db_path, _DB_TEST_DB_1)
     with FileUtils(reference_db_path) as db:
         db.find(disk, dir,  name, include_path, exclude_path, size, SHA, False, NumbersFormat.KILOBYTES)
+
+
+_DISK_1_UUID = "0a2e2cb7-4543-43b3-a04a-40959889bd45"
+_STORAGE_PATH = "home/dimagolov/git/fileManager/test_data/storage"
+
+
+@pytest.fixture()
+def disk_1(mocker, tmp_path: Path) -> tuple[Path, Path]:
+    """DB and mount point of disk 1 with storage/second_dir/foo.txt, some links and another disk mounted on it"""
+    db_path, mountpoint = tmp_path / _TEST_DB_NAME, tmp_path / "mount"
+    create_db(db_path, _DB_TEST_DB_1)
+    storage = mountpoint / _STORAGE_PATH
+    (storage / "second_dir").mkdir(parents=True)
+    (storage / "second_dir" / "foo.txt").touch()
+    (storage / "link").symlink_to(storage)
+    (storage / "outside").symlink_to(tmp_path)
+    (tmp_path / "link").symlink_to(storage)
+    (mountpoint / "home/important.txt").write_text("important")
+    (mountpoint / "other_disk").mkdir()
+    mocker.patch("file_manager.file_database.get_disk_info", return_value={"mountpoint": str(mountpoint)})
+    mocker.patch("pathlib.Path.is_mount", lambda path: path in (mountpoint, mountpoint / "other_disk"))
+    return db_path, mountpoint
+
+
+@pytest.mark.parametrize(
+    "src, dst, result, fsrecord_id",
+    [
+        ("second_dir", "home/new/sub/", "home/new/sub/second_dir", 18),
+        ("second_dir", "home/new/sub/re..named", "home/new/sub/re..named", 18),
+        ("second_dir/foo.txt", "home/new/", "home/new/foo.txt", 19),
+        ("second_dir", "home/dimagolov/", "home/dimagolov/second_dir", 18),
+        ("./link//second_dir/", "home/new/", "home/new/second_dir", 18),
+        ("second_dir", f"./{_STORAGE_PATH}//link/new/", f"{_STORAGE_PATH}/new/second_dir", 18),
+        ("link", "home/new/", "home/new/link", 31),
+    ]
+)
+def test_move_fs_item(disk_1: tuple[Path, Path], src: str, dst: str, result: str, fsrecord_id: int) -> None:
+    db_path, mountpoint = disk_1
+    with FileUtils(db_path) as db:
+        assert db.move_fs_item(_DISK_1_UUID, f"{_STORAGE_PATH}/{src}", dst, dry_run=False) == 0
+
+    assert (mountpoint / result).exists()
+    assert not (mountpoint / _STORAGE_PATH / src).exists()
+    with FileUtils(db_path) as db:
+        assert db.get_path(fsrecord_id) == result
+
+
+def _get_content(path: Path) -> dict[Path, bytes | None]:
+    """All files and dirs under path"""
+    return {item: item.read_bytes() if item.is_file() else None for item in path.rglob("*")}
+
+
+def test_move_fs_item_dry_run_missing_parent(disk_1: tuple[Path, Path], tmp_path: Path) -> None:
+    content = _get_content(tmp_path)
+    with FileUtils(disk_1[0]) as db:
+        assert db.move_fs_item(_DISK_1_UUID, f"{_STORAGE_PATH}/second_dir", "home/new/", dry_run=True) == 0
+
+    assert _get_content(tmp_path) == content
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize(
+    "src, dst",
+    [
+        ("second_dir/foo.txt", "home/new/../important.txt"),
+        ("second_dir", "home/important.txt/../new"),
+        ("second_dir", "home/important.txt/new/"),
+        ("second_dir", "other_disk/new/"),
+        ("second_dir", f"{_STORAGE_PATH}/outside/new/"),
+        ("link/second_dir", f"{_STORAGE_PATH}/second_dir/new/"),
+        ("second_dir/..", "home/new/"),
+        ("missing/../link", "home/new/"),
+        ("../../../../../../../link", "home/new/"),
+        ("outside/link", "home/new/"),
+    ]
+)
+def test_move_fs_item_refused(disk_1: tuple[Path, Path], tmp_path: Path, src: str, dst: str, dry_run: bool) -> None:
+    content = _get_content(tmp_path)
+    with FileUtils(disk_1[0]) as db:
+        with pytest.raises(ValueError):
+            db.move_fs_item(_DISK_1_UUID, f"{_STORAGE_PATH}/{src}", dst, dry_run=dry_run)
+
+    assert _get_content(tmp_path) == content
