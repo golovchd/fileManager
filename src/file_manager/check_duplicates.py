@@ -7,7 +7,7 @@ import logging
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from sqlite3 import OperationalError
+from sqlite3 import Cursor, OperationalError
 from time import CLOCK_MONOTONIC, clock_gettime_ns
 from typing import Any
 
@@ -22,13 +22,20 @@ DEFAULT_MIN_COMMON_MB = 20  # 20 MB
 
 DISK_SELECT_LABEL = ("SELECT `ROWID`, `UUID`, `DiskSize`, `Label` "
                      "FROM `disks` WHERE `Label` = ?")
+_PARENT_FILTER = ("AND `ParentId` IN ("
+                  "WITH RECURSIVE dirs(id) AS ("
+                  "SELECT ? UNION ALL "
+                  "SELECT child.ROWID FROM `fsrecords` AS child "
+                  "JOIN dirs ON child.`ParentId` = dirs.id "
+                  "WHERE child.`FileId` IS NULL AND child.`DiskId` = ?) "
+                  "SELECT id FROM dirs) ")
 DUPLICATES_FOLDERS = ("SELECT * FROM "
                       "(SELECT `FileId`, COUNT(*) AS `FileCount`, "
                       "GROUP_CONCAT(`ParentId`) AS `Parents`"
                       "FROM `fsrecords` "
                       "INNER JOIN `files` ON `files`.ROWID = `FileId` "
                       "WHERE `FileId` IS NOT NULL "
-                      "AND `DiskId` = ? AND `FileSize` > ? "
+                      "AND `DiskId` = ? AND `FileSize` > ? {}"
                       "GROUP BY `FileId`) "
                       "WHERE `FileCount` > 1 "
                       "ORDER BY `Parents` ASC, `FileCount`")
@@ -44,7 +51,7 @@ SELECT_COPIES_IN_DIR = ("SELECT *, `FileSize`*(duplicates_count-1) AS dup_size"
                         "COUNT(*) AS duplicates_count, `SHA1` "
                         "FROM `fsrecords` "
                         "INNER JOIN `files` ON `files`.`ROWID` = `FileId` "
-                        "WHERE `DiskId` = ? AND `FileSize` > ? "
+                        "WHERE `DiskId` = ? AND `FileSize` > ? {}"
                         "GROUP BY `ParentId`, `FileId`, `FileSize`) "
                         "WHERE duplicates_count > 1 "
                         "ORDER BY dup_size DESC, `ParentId`, `FileId`")
@@ -276,11 +283,18 @@ class FileDuplicates(FileManagerDatabase):
         if self.cleanup:
             print(f"{reclaimed_size}B was reclaimed")
 
-    def search_duplicate_folders(self, min_common_size: int) -> None:
+    def _query_duplicates(self, query: str, parent_id: int | None) -> Cursor:
+        params = [self._disk_id, self._min_size]
+        parent_filter = ""
+        if parent_id is not None:
+            parent_filter = _PARENT_FILTER
+            params.extend([parent_id, self._disk_id])
+        return self._exec_query(query.format(parent_filter), params, commit=False)
+
+    def search_duplicate_folders(
+            self, min_common_size: int, parent_id: int | None = None) -> None:
         start_time = clock_gettime_ns(CLOCK_MONOTONIC)
-        for row in self._exec_query(DUPLICATES_FOLDERS,
-                                    (self._disk_id, self._min_size),
-                                    commit=False):
+        for row in self._query_duplicates(DUPLICATES_FOLDERS, parent_id):
             logging.debug(f"File {row[0]} have {row[1]} duplicates in "
                           f"folders {row[2]}")
             dirs = sorted([int(dir) for dir in row[2].split(",")])
@@ -299,14 +313,13 @@ class FileDuplicates(FileManagerDatabase):
                      f"duplicate_dirs_count={len(self.duplicate_dirs)}, "
                      )
 
-    def search_file_copies_in_folder(self) -> None:
+    def search_file_copies_in_folder(
+            self, parent_id: int | None = None) -> None:
         reclaim_size = 0
         reclaimed_size = 0
         reclaim_groups = 0
         files_to_delete = 0
-        for row in self._exec_query(SELECT_COPIES_IN_DIR,
-                                    (self._disk_id, self._min_size),
-                                    commit=False):
+        for row in self._query_duplicates(SELECT_COPIES_IN_DIR, parent_id):
             self.file_info[row[0]] = FileInfo(row[0], row[2], row[5])
             reclaim_size += row[6]
             reclaim_groups += 1
@@ -516,6 +529,9 @@ def main(argv: Any = None) -> None:
     disk.add_argument("-u", "--uuid", type=str,
                       help="Disk UUID to process")
     arg_parser.add_argument(
+        "-p", "--parent-path", type=Path,
+        help="Limit search and cleanup to this disk-relative folder and its subfolders")
+    arg_parser.add_argument(
         "--database",
         type=Path,
         help="Database file path",
@@ -562,10 +578,19 @@ def main(argv: Any = None) -> None:
             args.cleanup, args.dry_run, args.yes
             ) as file_db:
         file_db.set_disk_by_name(args.uuid or args.label)
+        parent_id = None
+        if args.parent_path is not None:
+            path = args.parent_path
+            if path.is_absolute() or not path.parts or ".." in path.parts:
+                arg_parser.error("--parent-path must be a folder relative to the disk root")
+            try:
+                parent_id = file_db.get_dir_id(list(path.parts), insert_dirs=False)
+            except ValueError:
+                arg_parser.error(f"--parent-path folder not found on this disk: {path}")
         if args.cleanup:
             file_db.set_mountpoint()
-        file_db.search_file_copies_in_folder()
-        file_db.search_duplicate_folders(args.min_common_size)
+        file_db.search_file_copies_in_folder(parent_id)
+        file_db.search_duplicate_folders(args.min_common_size, parent_id)
 
 
 if __name__ == "__main__":

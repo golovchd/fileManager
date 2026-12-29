@@ -18,6 +18,11 @@ Run commands below using `uv` (`uv run <command nmame>`), use `-h`/`--help` to g
 - `check-duplicates` - Search and removal of duplicated files on specific disk
 - `import-media` - Import media files to storage location. Prototype, work in progress
 
+To check only `Photos` and its subfolders on a disk labeled `Archive`, run
+`uv run check-duplicates -l Archive --parent-path Photos`. Both copies must be
+inside the selected folder tree to be considered for cleanup. Omit
+`--parent-path` to check the whole disk.
+
 ## Using S3 backend
 
 You could use S3 URL (`s3://bucket/path`) as media location for `update-database` command.
